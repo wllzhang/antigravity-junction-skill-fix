@@ -25,7 +25,18 @@ $bridgeScript = Join-Path $scriptRoot 'bridge.ps1'
 
 if (-not $KeepBridges -and (Test-Path -LiteralPath $bridgeScript)) {
     Write-Host "Restoring bridged directories back to original Junctions/Symlinks..." -ForegroundColor Cyan
-    & $bridgeScript -Action Restore
+    if ($Workspace) {
+        $wsSkillDirs = @()
+        foreach ($rel in @('.agents\skills', '.gemini\skills')) {
+            $cand = Join-Path (Get-Location) $rel
+            if (Test-Path -LiteralPath $cand -PathType Container) { $wsSkillDirs += $cand }
+        }
+        if ($wsSkillDirs.Count -gt 0) {
+            & $bridgeScript -Action Restore -TargetDir $wsSkillDirs -Mode HardLink
+        }
+    } else {
+        & $bridgeScript -Action Restore
+    }
 }
 
 $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }

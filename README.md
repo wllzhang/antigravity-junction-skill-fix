@@ -6,7 +6,7 @@
 [![Awesome Antigravity Tools](https://img.shields.io/badge/Awesome-Antigravity--Tools-brightgreen?logo=google&logoColor=white)](https://github.com/wllzhang/awesome-antigravity-tools)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-5391FE.svg?logo=powershell)](https://github.com/PowerShell/PowerShell)
 
-**antigravity-junction-skill-fix** is an open-source Antigravity plugin and standalone utility that solves the issue where Antigravity cannot discover skills mounted via Windows directory links (NTFS Junctions `mklink /J` or Directory Symlinks `mklink /D`).
+**antigravity-junction-skill-fix** is an open-source Antigravity plugin and standalone utility that resolves skill discovery failures on Windows when skills are mounted via NTFS Directory Junctions (`mklink /J`) or Directory Symlinks (`mklink /D`).
 
 [中文说明 (Chinese Documentation)](README.zh-CN.md)
 
@@ -14,39 +14,43 @@
 
 ## 🔍 The Problem
 
-Antigravity's core engine uses a Go-based Language Server (`language_server_windows_x64.exe`). On Windows NTFS file systems:
-- Directory Junctions and Symlinks carry the `FILE_ATTRIBUTE_REPARSE_POINT` attribute.
-- Go's standard library `os.ReadDir` returns `DirEntry` whose `entry.IsDir()` evaluates to **`false`** for reparse points.
-- Go's official `filepath.Walk` and `filepath.WalkDir` behavior explicitly specifies: **"Walk does not follow symbolic links"**.
-- As a result, any Skill mounted as a directory link (such as `ego-browser` or package-manager-linked skills) is completely ignored during skill discovery.
+Antigravity's core engine uses a Go-based Language Server (`language_server.exe`) compiled with Go 1.23+:
+- On Windows without Developer Mode, skill managers (such as Skills Manager or Magpie) fall back to **NTFS Directory Junctions** (`mklink /J`) to avoid `ERROR_PRIVILEGE_NOT_HELD`.
+- Since Go 1.23 (`GODEBUG=winsymlink=1` default), Go classifies NTFS Junctions as **`fs.ModeIrregular`** rather than `IsDir()` or `fs.ModeSymlink`. Antigravity's skill scanner silently skips them.
+- Meanwhile, since Antigravity `1.5.2+`, workspace `.agents/skills.json` files are confined to the repository root and cannot point to external directories outside the workspace.
 
 ---
 
-## 💡 The Solution: Zero-Copy Hardlink Directory Bridge
+## 💡 The v2.0 Hybrid Solution
 
-This project automatically detects directory junctions and symlinks across your global (`~/.gemini/config/skills/`) and workspace skill folders, transforming them into **real directories (`d----`)** containing **NTFS Hardlinks**:
+Version `2.0.0` introduces a **Hybrid Dual-Mode Engine** (`-Mode Auto`) that chooses the optimal strategy for each scope:
 
 ```mermaid
 flowchart LR
-    A["SessionStart Hook"] --> B["Detect Junction / Symlink"]
-    B --> C["Real Dir + NTFS Hardlinks"]
-    C --> D["SKILL.md Loaded"]
+    A["SessionStart Hook"] --> B{"Global or Workspace?"}
+    B -->|"Global (~/.gemini/config/skills)"| C["Manifest Mode: skills.json"]
+    B -->|"Workspace (.agents/skills)"| D["HardLink Mode: Real Dir + NTFS Hardlinks"]
+    C --> E["SKILL.md Loaded (Zero Conflict)"]
+    D --> E
 ```
 
-### Key Advantages:
-1. **Zero Additional Disk Usage**: On the same NTFS drive (e.g. `C:` to `C:`), files are created as hardlinks pointing directly to the target's MFT record.
-2. **Instant Live Synchronization**: Editing files in the source application is immediately reflected in Antigravity without needing a re-sync.
-3. **100% Reversible**: Each bridge folder stores `.bridge_meta.json`. Running `-Action Restore` reverts real directories back into original junctions cleanly without touching source files.
-4. **Cross-Platform Resilient**: If checked into a repository shared with macOS/Linux, it gracefully no-ops without throwing errors.
-5. **Zero Hardcoded Paths**: Strictly environment-agnostic; resolves all directories dynamically.
+### 1. Global Skills (`~/.gemini/config/skills/`) → Non-Destructive `Manifest` Mode
+- **Zero `TARGET_CONFLICT`**: Leaves NTFS Junctions and Symlinks completely untouched on disk, staying 100% compatible with `skills-manager-cli` and other symlink managers.
+- **Canonical Editing**: Generates and maintains `~/.gemini/config/skills.json` (`entries` + `include_only`) pointing directly to the resolved upstream directories, so Agents see and edit the canonical source files directly.
+- **Zero-Copy Cross-Drive**: Works across different drive letters (e.g., `D:` linked to `C:`) without duplicating files.
+- **Automatic v1 Migration**: Any legacy v1 `.bridge_meta.json` folders in `~/.gemini/config/skills/` are automatically restored back into directory links on first run.
+
+### 2. Workspace Skills (`.agents/skills/`, `.gemini/skills/`) → Hardened `HardLink` Mode
+- **Sandbox-Safe**: Transforms workspace reparse points into real directories (`d----`) containing zero-copy NTFS hardlinks so Antigravity discovers them without violating workspace boundary rules.
+- **Severed-Hardlink Self-Healing**: Detects if an editor's atomic save (`temp -> rename`) broke an NTFS hardlink and automatically heals it while preserving the newer edit.
+- **Reverse Sync for New Files**: Newly created files inside a bridged skill folder are reverse-propagated to the upstream source and hardlinked instead of being pruned.
+- **Safe Unprivileged Restore**: Restoring a bridge whose metadata recorded `SymbolicLink` automatically falls back to `mklink /J` if Developer Mode is disabled.
 
 ---
 
 ## 🚀 Quick Start
 
 ### Option 1: Install as Antigravity Plugin (Recommended)
-
-Clone the repository and run the installer:
 
 ```powershell
 git clone https://github.com/wllzhang/antigravity-junction-skill-fix.git
@@ -55,41 +59,37 @@ pwsh -ExecutionPolicy Bypass -File .\install.ps1
 ```
 *(Or in Windows PowerShell 5.1: `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
 
-The installer copies the plugin into `~/.gemini/config/plugins/antigravity-junction-skill-fix` and triggers an initial bridge scan. From then on, every new conversation session in Antigravity automatically checks and keeps your skills bridged!
+The installer deploys the plugin to `~/.gemini/config/plugins/antigravity-junction-skill-fix` and runs an initial scan. Every new Antigravity conversation (`SessionStart`) keeps both global manifests and workspace bridges up to date automatically.
 
 ---
 
 ### Option 2: Standalone CLI Usage
 
-You can also use `scripts/bridge.ps1` as a standalone utility without installing the plugin:
-
 ```powershell
-# 1. Scan for raw directory junctions and bridged skills
+# 1. Scan for directory junctions, manifest mappings, and bridged skills
 pwsh .\scripts\bridge.ps1 -Action Scan
 
-# 2. Bridge all junctions in global & workspace directories
+# 2. Run Auto mode (Manifest for global, HardLink for workspace/custom)
 pwsh .\scripts\bridge.ps1 -Action Bridge
 
-# 3. Incrementally sync newly added files from source
+# 3. Explicitly choose an engine mode (-Mode Auto | Manifest | HardLink)
+pwsh .\scripts\bridge.ps1 -Action Bridge -TargetDir "D:\my-skills" -Mode Manifest
+
+# 4. Sync updates / heal hardlinks
 pwsh .\scripts\bridge.ps1 -Action Sync
 
-# 4. Revert all bridges back to original NTFS Junctions
+# 5. Revert bridges / clean managed manifest entries
 pwsh .\scripts\bridge.ps1 -Action Restore
 
-# 5. Inspect status
+# 6. Inspect status
 pwsh .\scripts\bridge.ps1 -Action Status
-```
-
-You can target a specific directory using `-TargetDir`:
-```powershell
-pwsh .\scripts\bridge.ps1 -Action Bridge -TargetDir "D:\my-skills"
 ```
 
 ---
 
 ## 🛠️ Uninstallation
 
-To cleanly restore all skills to their original Junction state and remove the plugin:
+To cleanly restore all skills and remove the plugin:
 
 ```powershell
 pwsh .\scripts\uninstall.ps1
@@ -99,13 +99,13 @@ pwsh .\scripts\uninstall.ps1
 
 ## 🧪 Testing
 
-The project includes an end-to-end test suite testing detection, 2-tier junction chains, hardlink synchronization, incremental sync, and restore:
+The project includes an end-to-end test suite covering 2-tier junction chains, hardlink live sync, severed-hardlink self-healing, reverse sync, unprivileged restore fallback, and Manifest mode (`skills.json` merging & legacy v1 migration):
 
 ```powershell
 pwsh -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
 ```
 
-All tests run automatically on GitHub Actions (`windows-latest`) on every PR and commit.
+All tests run automatically on GitHub Actions (`windows-latest`) on both `pwsh` and Windows PowerShell 5.1 (`powershell`).
 
 ---
 

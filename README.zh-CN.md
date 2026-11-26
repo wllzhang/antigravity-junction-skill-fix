@@ -6,7 +6,7 @@
 [![Awesome Antigravity Tools](https://img.shields.io/badge/Awesome-Antigravity--Tools-brightgreen?logo=google&logoColor=white)](https://github.com/wllzhang/awesome-antigravity-tools)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-5391FE.svg?logo=powershell)](https://github.com/PowerShell/PowerShell)
 
-**antigravity-junction-skill-fix** 是一套开源的 Antigravity 插件与独立命令行工具，专为解决 Antigravity 在 Windows 下**无法识别通过目录联接（NTFS Junction `mklink /J`）或目录符号链接（Symlink `mklink /D`）挂载的 Skills** 这一硬伤问题而设计。
+**antigravity-junction-skill-fix** 是一套开源的 Antigravity 插件与独立命令行工具，专为解决 Antigravity 在 Windows 下**无法识别通过目录联接（NTFS Junction `mklink /J`）或目录符号链接（Symlink `mklink /D`）挂载的 Skills** 而设计。
 
 [English Documentation (英文文档)](README.md)
 
@@ -14,41 +14,43 @@
 
 ## 🔍 问题根因解析
 
-Antigravity 的核心文件发现与调度引擎是基于 Go 语言编译的本地 Language Server（`language_server_windows_x64.exe`）。
-
-在 Windows NTFS 文件系统下：
-1. 任何通过 `mklink /J` 或 `mklink /D` 创建的目录链接均带有 Windows `FILE_ATTRIBUTE_REPARSE_POINT`（重解析点）属性，在 PowerShell 中标记为 `l----`。
-2. Go 标准库在 Windows 上的 `os.ReadDir` 返回的 `DirEntry`，其 `entry.IsDir()` 会判定为 **`false`**。
-3. Go 官方的 `filepath.Walk` 与 `filepath.WalkDir` 规范明确写道：“**Walk does not follow symbolic links**”（目录遍历不追踪符号链接）。
-4. 这导致通过目录链接挂载的技能（例如 `ego-browser`、包管理器外部引用的技能等）被 Antigravity 的技能扫描引擎**直接完全忽略**，无法在可用技能列表中展示或激活。
+Antigravity 的核心文件发现与调度引擎是基于 Go 1.23+ 编译的本地 Language Server（`language_server.exe`）：
+1. 在未开启 Windows 开发者模式的普通权限下，Skills Manager、Magpie 等管理工具会自动回退为创建 **NTFS 目录联接（`mklink /J`）**。
+2. 自 Go 1.23 起（默认 `GODEBUG=winsymlink=1`），Go 标准库将 Windows NTFS Junction 归类为 **`fs.ModeIrregular`**（既非 `IsDir()` 也非 `fs.ModeSymlink`），导致 Antigravity 技能扫描器直接静默跳过所有 Junction 技能。
+3. 同时，自 Antigravity `1.5.2+` 起，工作区内的 `.agents/skills.json` 受安全策略限制，禁止引用仓库根目录之外的外部路径。
 
 ---
 
-## 💡 解决方案：零磁盘开销实体硬链接桥接 (Hardlink Directory Bridge)
+## 💡 v2.0 混合双引擎解决方案
 
-本工具通过检测技能目录（全局 `~/.gemini/config/skills/` 以及工作区目录），将所有目录链接透明重构为**实体文件夹（`d----`）**，内部文件直接使用 **NTFS 文件硬链接（Hardlink）** 映射回原始物理目录：
+`v2.0.0` 引入了**混合双模式引擎（`-Mode Auto`）**，针对全局目录与工作区目录分别采用最稳妥的处理策略：
 
 ```mermaid
 flowchart LR
-    A["SessionStart 钩子"] --> B["检测 Junction / Symlink"]
-    B --> C["实体目录 + NTFS 硬链接"]
-    C --> D["成功识别 SKILL.md"]
+    A["SessionStart 钩子"] --> B{"全局目录还是工作区?"}
+    B -->|"全局 (~/.gemini/config/skills)"| C["Manifest 模式: 生成 skills.json"]
+    B -->|"工作区 (.agents/skills)"| D["HardLink 模式: 实体目录 + NTFS 硬链接"]
+    C --> E["成功识别 SKILL.md (零冲突)"]
+    D --> E
 ```
 
-### 核心技术优势：
-1. **零空间冗余（Zero Copy）**：同一逻辑卷（如 C: 到 C:）内硬链接指向同一底层 MFT 数据，不占用任何额外磁盘空间。
-2. **实时双向同步**：硬链接文件修改即时两端生效，源程序更新技能内容时，Antigravity 侧瞬间可见，无需重复复制。
-3. **100% 安全可逆**：每个桥接目录自动写入隐藏的 `.bridge_meta.json` 记录原始链接信息。运行 `-Restore` 可将目录无损还原回原始 Junction，卸载无残留。
-4. **跨卷自动降级**：若源目录跨越磁盘（如 D: 到 C:），自动降级为文件镜像模式。
-5. **杜绝隐私泄露**：全代码零硬编码个人路径，动态适配任意 Windows 环境。
+### 1. 全局技能目录（`~/.gemini/config/skills/`）→ 无损 `Manifest` 模式
+- **彻底告别 `TARGET_CONFLICT`**：保留磁盘上的目录联接 / 符号链接原封不动，与 `skills-manager-cli` 等包管理器 100% 兼容，随时增删更新零冲突。
+- **Agent 直改源头本体**：自动维护 `~/.gemini/config/skills.json`（`entries` + `include_only`）直接指向真实源目录，Agent 读取和修改的直接就是唯一本体，永不分叉。
+- **跨盘符零拷贝**：即使源目录位于 `D:` 盘而全局配置位于 `C:` 盘，也无需复制任何文件。
+- **v1 自动迁移**：首次运行会自动将全局目录下遗留的 v1 `.bridge_meta.json` 桥接目录无损还原回原生目录链接。
+
+### 2. 工作区技能目录（`.agents/skills/`、`.gemini/skills/`）→ 强化版 `HardLink` 模式
+- **绕过工作区外部路径限制**：将外部目录链接透明重构为实体文件夹（`d----`）+ 零空间冗余的 NTFS 文件硬链接。
+- **断链自愈**：通过 Win32 文件 ID 检测编辑器原子保存（`tmp -> rename`）导致的硬链接断裂，自动保留最新修改并重新打通硬链接。
+- **新建文件反向同步**：在桥接目录内新建的文件会自动反向同步至源目录并建立硬链接，不再被清理逻辑误删。
+- **无特权安全还原**：即使元数据记录原类型为 `SymbolicLink`，在未开启开发者模式时 `-Action Restore` 也会自动回退为 `mklink /J`，杜绝还原失败。
 
 ---
 
 ## 🚀 快速上手
 
 ### 方式 1：作为 Antigravity 插件一键安装（推荐）
-
-克隆仓库并执行安装脚本：
 
 ```powershell
 git clone https://github.com/wllzhang/antigravity-junction-skill-fix.git
@@ -57,41 +59,37 @@ pwsh -ExecutionPolicy Bypass -File .\install.ps1
 ```
 *(如果是 Windows PowerShell 5.1 环境，可运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
 
-安装程序会将插件部署到 `~/.gemini/config/plugins/antigravity-junction-skill-fix` 并立即执行一次全量扫描桥接。从此以后，Antigravity 每次创建新会话（`SessionStart`）都会自动维护所有技能链接，彻底实现静默无感运行！
+安装程序会将插件部署到 `~/.gemini/config/plugins/antigravity-junction-skill-fix` 并立即执行一次初始化扫描。此后每次开启新会话（`SessionStart`），插件都会自动维护全局清单与工作区硬链接桥接。
 
 ---
 
-### 方式 2：纯命令行独立运行（无需安装插件）
-
-您也可以将 `scripts/bridge.ps1` 作为独立的 CLI 脚本调用：
+### 方式 2：纯命令行独立运行
 
 ```powershell
-# 1. 扫描当前有哪些未识别的目录链接与已桥接目录
+# 1. 扫描当前技能链接、Manifest 映射与硬链接桥接状态
 pwsh .\scripts\bridge.ps1 -Action Scan
 
-# 2. 执行桥接转换 (将 Junction 转为硬链接目录)
+# 2. 执行自动模式处理 (全局走 Manifest，工作区/自定义目录走 HardLink)
 pwsh .\scripts\bridge.ps1 -Action Bridge
 
-# 3. 增量同步 (当源目录新增文件时同步硬链接)
+# 3. 显式指定运行模式 (-Mode Auto | Manifest | HardLink)
+pwsh .\scripts\bridge.ps1 -Action Bridge -TargetDir "D:\my-skills" -Mode Manifest
+
+# 4. 增量同步与硬链接自愈
 pwsh .\scripts\bridge.ps1 -Action Sync
 
-# 4. 一键无损还原 (撤销桥接，恢复为原始 Junction)
+# 5. 一键无损还原 (恢复目录链接 / 清理托管的 Manifest 条目)
 pwsh .\scripts\bridge.ps1 -Action Restore
 
-# 5. 查看当前状态清单
+# 6. 查看当前状态清单
 pwsh .\scripts\bridge.ps1 -Action Status
-```
-
-指定自定义扫描路径：
-```powershell
-pwsh .\scripts\bridge.ps1 -Action Bridge -TargetDir "D:\my-skills"
 ```
 
 ---
 
 ## 🛠️ 彻底卸载
 
-如需卸载，运行卸载脚本即可将所有已桥接技能安全恢复为原始 Junction 状态，并清理插件自身文件：
+如需卸载，运行卸载脚本即可无损还原所有状态并清理插件文件：
 
 ```powershell
 pwsh .\scripts\uninstall.ps1
@@ -101,13 +99,13 @@ pwsh .\scripts\uninstall.ps1
 
 ## 🧪 自动化测试
 
-项目内置端到端全生命周期测试套件，全面覆盖多层嵌套链接解析、实体目录转换、硬链接实时同步、增量文件添加与逆向还原：
+项目内置端到端测试套件，覆盖多层嵌套链接解析、硬链接实时同步、断链自愈、新建文件反向同步、无特权还原回退以及 Manifest 模式（`skills.json` 合并与 v1 自动迁移）：
 
 ```powershell
 pwsh -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
 ```
 
-测试在 GitHub Actions（`windows-latest` 虚拟机）上对 `pwsh` 与 `powershell` 进行持续集成验证。
+测试在 GitHub Actions（`windows-latest` 虚拟机）上对 `pwsh` 与 Windows PowerShell 5.1（`powershell`）进行持续集成验证。
 
 ---
 

@@ -69,7 +69,18 @@ Write-Host "Plugin files deployed successfully." -ForegroundColor Green
 Write-Host "Running initial skill junction scan & bridge..." -ForegroundColor Cyan
 $bridgeScript = Join-Path $scriptsDest 'bridge.ps1'
 if (Test-Path -LiteralPath $bridgeScript) {
-    & $bridgeScript -Action Bridge
+    if ($Workspace) {
+        $wsSkillDirs = @()
+        foreach ($rel in @('.agents\skills', '.gemini\skills')) {
+            $cand = Join-Path (Get-Location) $rel
+            if (Test-Path -LiteralPath $cand -PathType Container) { $wsSkillDirs += $cand }
+        }
+        if ($wsSkillDirs.Count -gt 0) {
+            & $bridgeScript -Action Bridge -TargetDir $wsSkillDirs -Mode HardLink
+        }
+    } else {
+        & $bridgeScript -Action Bridge
+    }
 }
 
 Write-Host "----------------------------------------------------------" -ForegroundColor Green

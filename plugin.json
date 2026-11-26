@@ -1,9 +1,9 @@
 {
   "name": "antigravity-junction-skill-fix",
   "displayName": "Antigravity Windows Junction Skill Bridge",
-  "description": "Zero-copy NTFS hardlink directory bridge that resolves Go language server skill discovery failures for Windows directory junctions and symlinks.",
+  "description": "Hybrid skill discovery bridge for Antigravity on Windows: non-destructive skills.json manifest mapping for global skills (Skills Manager compatible) and zero-copy NTFS hardlink directory bridge for workspace skills.",
   "logo": "assets/logo.svg",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "author": {
     "name": "wllzhang",
     "url": "https://github.com/wllzhang"
