@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    antigravity-junction-skill-fix - Hybrid Skill Discovery Bridge (v2.0.0)
+    antigravity-junction-skill-fix - Hybrid Skill Discovery Bridge (v2.1.0)
     Resolves Antigravity skill discovery failures on Windows for NTFS Junctions and Symlinks.
 
 .DESCRIPTION
@@ -11,8 +11,9 @@
       pointing to canonical upstream skill directories. Automatically migrates legacy v1 bridges.
     - HardLink Mode (default for workspace .agents/skills and .gemini/skills):
       Converts reparse points into real directories containing zero-copy NTFS hardlinks,
-      with severed-hardlink self-healing, reverse-sync for newly created files, and
-      unprivileged SymbolicLink -> Junction restore fallback.
+      stores bridge metadata in an external hidden state file (~/.gemini/config/.junction_bridge_state.json)
+      to avoid polluting skill folders, provides severed-hardlink self-healing, reverse-sync
+      for newly created files, no-op sync idempotency, and unprivileged SymbolicLink -> Junction restore fallback.
 
 .PARAMETER Action
     Operation to perform: 'Scan', 'Bridge', 'Sync', 'Restore', or 'Status'. Default is 'Bridge'.
@@ -25,6 +26,10 @@
 
 .PARAMETER Force
     Force re-bridging even if up-to-date (HardLink mode) or force manifest rewrite.
+
+.PARAMETER StateFile
+    Optional custom path for the external HardLink bridge state store JSON file.
+    Defaults to $env:ANTIGRAVITY_BRIDGE_STATE_FILE or ~/.gemini/config/.junction_bridge_state.json.
 
 .PARAMETER HookMode
     Runs in Antigravity lifecycle hook mode (reads stdin context, outputs JSON {} to stdout).
@@ -45,6 +50,8 @@ param(
 
     [Parameter(ParameterSetName = 'Cli')]
     [switch]$Force,
+
+    [string]$StateFile,
 
     [Parameter(ParameterSetName = 'Hook')]
     [switch]$HookMode
@@ -201,7 +208,13 @@ function Test-IsTransientTempFile {
 function Test-IsExcludedRelativePath {
     param([string]$RelPath)
     if (-not $RelPath) { return $false }
-    return ($RelPath -ieq '.git' -or $RelPath -imatch '^\.git[\\/]' -or $RelPath -imatch '[\\/]\.git([\\/]|$)')
+    return (
+        $RelPath -ieq '.git' -or
+        $RelPath -imatch '^\.git[\\/]' -or
+        $RelPath -imatch '[\\/]\.git([\\/]|$)' -or
+        $RelPath -ieq '.bridge_meta.json' -or
+        $RelPath -imatch '[\\/]\.bridge_meta\.json$'
+    )
 }
 
 function Test-SamePhysicalFile {
@@ -343,16 +356,125 @@ function Resolve-TargetRecursive {
     return $current
 }
 
-function Test-IsBridgedFolder {
+$script:BridgeStateCachePath = $null
+$script:BridgeStateMap = $null
+
+function Get-BridgeStateFilePath {
+    if ($StateFile) {
+        return (Normalize-PathString -Path $StateFile)
+    }
+    if ($env:ANTIGRAVITY_BRIDGE_STATE_FILE) {
+        return (Normalize-PathString -Path $env:ANTIGRAVITY_BRIDGE_STATE_FILE)
+    }
+    $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    if (-not $userHome) { return '' }
+    return (Normalize-PathString -Path (Join-Path $userHome '.gemini\config\.junction_bridge_state.json'))
+}
+
+function Get-BridgeStateMap {
+    $statePath = Get-BridgeStateFilePath
+    if ($null -ne $script:BridgeStateMap -and $script:BridgeStateCachePath -ieq $statePath) {
+        return $script:BridgeStateMap
+    }
+
+    $map = [ordered]@{}
+    if ($statePath -and (Test-Path -LiteralPath $statePath -PathType Leaf)) {
+        try {
+            $raw = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8
+            if ($raw -and $raw.Trim()) {
+                $doc = $raw | ConvertFrom-Json
+                if ($doc -and $doc.PSObject.Properties['bridges'] -and $doc.bridges) {
+                    foreach ($prop in $doc.bridges.PSObject.Properties) {
+                        if ($prop.Name -and $null -ne $prop.Value) {
+                            $normKey = Normalize-PathString -Path $prop.Name
+                            $map[$normKey] = $prop.Value
+                        }
+                    }
+                }
+            }
+        } catch {
+            Write-Log "Could not parse bridge state store '$statePath'; starting with empty map." 'Warn'
+        }
+    }
+
+    $script:BridgeStateCachePath = $statePath
+    $script:BridgeStateMap = $map
+    return $script:BridgeStateMap
+}
+
+function Find-BridgeStateKey {
+    param($Map, [string]$Path)
+    $norm = Normalize-PathString -Path $Path
+    if (-not $norm -or -not $Map) { return $null }
+    foreach ($k in @($Map.Keys)) {
+        if ($k -ieq $norm) { return $k }
+    }
+    return $null
+}
+
+function Write-BridgeStateStore {
+    param($Map)
+    $statePath = Get-BridgeStateFilePath
+    if (-not $statePath) { return }
+
+    if (-not $Map -or $Map.Count -eq 0) {
+        if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+            try { (Get-Item -LiteralPath $statePath -Force).Attributes = 'Archive' } catch {}
+            Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+        }
+        return
+    }
+
+    $sortedBridges = [ordered]@{}
+    foreach ($k in @($Map.Keys | Sort-Object)) {
+        $sortedBridges[$k] = $Map[$k]
+    }
+    $payload = [ordered]@{
+        version   = '2.1.0'
+        updatedAt = (Get-Date).ToString('o')
+        bridges   = $sortedBridges
+    }
+
+    if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+        try { (Get-Item -LiteralPath $statePath -Force).Attributes = 'Archive' } catch {}
+    }
+    Write-Utf8NoBom -Path $statePath -Content (($payload | ConvertTo-Json -Depth 6) + "`r`n")
+    try { (Get-Item -LiteralPath $statePath -Force).Attributes = 'Hidden, Archive' } catch {}
+}
+
+function Test-HasLegacyBridgeMeta {
     param([string]$Path)
     $metaFile = Join-Path $Path '.bridge_meta.json'
-    return (Test-Path -LiteralPath $metaFile)
+    return (Test-Path -LiteralPath $metaFile -PathType Leaf)
+}
+
+function Remove-LegacyBridgeMetaFile {
+    param([string]$Path)
+    $metaFile = Join-Path $Path '.bridge_meta.json'
+    if (Test-Path -LiteralPath $metaFile -PathType Leaf) {
+        try { (Get-Item -LiteralPath $metaFile -Force).Attributes = 'Archive' } catch {}
+        Remove-Item -LiteralPath $metaFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-IsBridgedFolder {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    if (Test-IsReparsePoint -Path $Path) { return $false }
+    if (Test-HasLegacyBridgeMeta -Path $Path) { return $true }
+    $map = Get-BridgeStateMap
+    return ($null -ne (Find-BridgeStateKey -Map $map -Path $Path))
 }
 
 function Read-BridgeMeta {
     param([string]$Path)
+    $map = Get-BridgeStateMap
+    $key = Find-BridgeStateKey -Map $map -Path $Path
+    if ($null -ne $key) {
+        return $map[$key]
+    }
     $metaFile = Join-Path $Path '.bridge_meta.json'
-    if (Test-Path -LiteralPath $metaFile) {
+    if (Test-Path -LiteralPath $metaFile -PathType Leaf) {
         try {
             return (Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json)
         } catch {
@@ -364,16 +486,69 @@ function Read-BridgeMeta {
 
 function Save-BridgeMeta {
     param([string]$Path, [psobject]$Meta)
-    $metaFile = Join-Path $Path '.bridge_meta.json'
-    if (Test-Path -LiteralPath $metaFile) {
-        try {
-            (Get-Item -LiteralPath $metaFile -Force).Attributes = 'Archive'
-        } catch {}
+    $normPath = Normalize-PathString -Path $Path
+    $map = Get-BridgeStateMap
+    $existingKey = Find-BridgeStateKey -Map $map -Path $normPath
+    if ($null -ne $existingKey -and $existingKey -cne $normPath) {
+        $map.Remove($existingKey)
     }
-    $json = $Meta | ConvertTo-Json -Depth 5
-    Write-Utf8NoBom -Path $metaFile -Content ($json + "`r`n")
+    $map[$normPath] = $Meta
+    Write-BridgeStateStore -Map $map
+    Remove-LegacyBridgeMetaFile -Path $Path
+}
+
+function Remove-BridgeMeta {
+    param([string]$Path)
+    $map = Get-BridgeStateMap
+    $existingKey = Find-BridgeStateKey -Map $map -Path $Path
+    if ($null -ne $existingKey) {
+        $map.Remove($existingKey)
+        Write-BridgeStateStore -Map $map
+    }
+    Remove-LegacyBridgeMetaFile -Path $Path
+}
+
+function Prune-StaleBridgeStateForParent {
+    param([string]$ParentDir)
+    $normParent = Normalize-PathString -Path $ParentDir
+    if (-not $normParent) { return }
+    $map = Get-BridgeStateMap
+    if (-not $map -or $map.Count -eq 0) { return }
+
+    $toRemove = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in @($map.Keys)) {
+        $kParent = Normalize-PathString -Path (Split-Path -Path $k -Parent)
+        if ($kParent -ieq $normParent) {
+            if (-not (Test-Path -LiteralPath $k -PathType Container) -or (Test-IsReparsePoint -Path $k)) {
+                $toRemove.Add($k) | Out-Null
+            }
+        }
+    }
+    if ($toRemove.Count -gt 0) {
+        foreach ($rk in $toRemove) {
+            $map.Remove($rk)
+            Write-Log "Pruned stale bridge state entry: $rk" 'Info'
+        }
+        Write-BridgeStateStore -Map $map
+    }
+}
+
+function Copy-FilePreservingTimestamp {
+    param([string]$SourceFile, [string]$DestFile)
+    Copy-Item -LiteralPath $SourceFile -Destination $DestFile -Force
     try {
-        (Get-Item -LiteralPath $metaFile -Force).Attributes = 'Hidden, Archive'
+        $srcItem = Get-Item -LiteralPath $SourceFile -Force
+        $dstItem = Get-Item -LiteralPath $DestFile -Force
+        if ($dstItem.LastWriteTimeUtc -ne $srcItem.LastWriteTimeUtc) {
+            $wasReadOnly = (($dstItem.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0)
+            if ($wasReadOnly) {
+                $dstItem.Attributes = ($dstItem.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+            }
+            $dstItem.LastWriteTimeUtc = $srcItem.LastWriteTimeUtc
+            if ($wasReadOnly) {
+                $dstItem.Attributes = ($dstItem.Attributes -bor [System.IO.FileAttributes]::ReadOnly)
+            }
+        }
     } catch {}
 }
 
@@ -403,11 +578,11 @@ function Create-HardLinkOrCopy {
             New-Item -ItemType HardLink -Path $DestFile -Target $SourceFile -Force -ErrorAction Stop | Out-Null
             return 'HardLink'
         } catch {
-            Copy-Item -LiteralPath $SourceFile -Destination $DestFile -Force
+            Copy-FilePreservingTimestamp -SourceFile $SourceFile -DestFile $DestFile
             return 'Copy'
         }
     } else {
-        Copy-Item -LiteralPath $SourceFile -Destination $DestFile -Force
+        Copy-FilePreservingTimestamp -SourceFile $SourceFile -DestFile $DestFile
         return 'Copy'
     }
 }
@@ -486,15 +661,15 @@ function Invoke-BridgeDirectory {
         $syncedList.Add($relativePath) | Out-Null
     }
 
-    $meta = @{
-        version        = '2.0.0'
+    $meta = [PSCustomObject][ordered]@{
+        version        = '2.1.0'
         originalType   = $linkType
         linkTarget     = $rawTarget
         resolvedTarget = $resolvedTarget
         bridgedAt      = (Get-Date).ToString('o')
         lastSyncAt     = (Get-Date).ToString('o')
         bridgeMode     = $modeUsed
-        syncedFiles    = @($syncedList)
+        syncedFiles    = @($syncedList | Sort-Object)
     }
 
     Save-BridgeMeta -Path $DirectoryPath -Meta $meta
@@ -506,6 +681,9 @@ function Invoke-SyncDirectory {
 
     $meta = Read-BridgeMeta -Path $DirectoryPath
     if (-not $meta) { return }
+
+    $hadLegacyMeta = Test-HasLegacyBridgeMeta -Path $DirectoryPath
+    $inExternalStore = ($null -ne (Find-BridgeStateKey -Map (Get-BridgeStateMap) -Path $DirectoryPath))
 
     $targetToCheck = if ($meta.linkTarget) { $meta.linkTarget } else { $meta.resolvedTarget }
     $currentResolved = Resolve-TargetRecursive -Path $targetToCheck
@@ -622,20 +800,42 @@ function Invoke-SyncDirectory {
         }
     }
 
-    $updatedMeta = @{
-        version        = '2.0.0'
-        originalType   = $meta.originalType
-        linkTarget     = $meta.linkTarget
-        resolvedTarget = $currentResolved
-        bridgedAt      = $meta.bridgedAt
-        lastSyncAt     = (Get-Date).ToString('o')
-        bridgeMode     = $modeUsed
-        syncedFiles    = @($srcRelMap.Keys | Sort-Object)
+    $newSyncedFiles = @($srcRelMap.Keys | Sort-Object)
+    $syncedListChanged = $false
+    if ($null -eq $prevSyncedSet -or $prevSyncedSet.Count -ne $newSyncedFiles.Count) {
+        $syncedListChanged = $true
+    } else {
+        foreach ($nf in $newSyncedFiles) {
+            if (-not $prevSyncedSet.Contains([string]$nf)) {
+                $syncedListChanged = $true
+                break
+            }
+        }
     }
 
-    Save-BridgeMeta -Path $DirectoryPath -Meta $updatedMeta
-    if ($hasUpdated) {
-        Write-Log "Bridge synced with updates: $DirectoryPath" 'Info'
+    $metaVersion = if ($meta.PSObject.Properties['version']) { $meta.version } else { '' }
+    $metaMode = if ($meta.PSObject.Properties['bridgeMode']) { $meta.bridgeMode } else { '' }
+    $metaNeedsSave = $hasUpdated -or $hadLegacyMeta -or (-not $inExternalStore) -or ($metaVersion -ne '2.1.0') -or ($metaMode -ne $modeUsed) -or $syncedListChanged
+
+    if ($metaNeedsSave) {
+        $bridgedAtValue = if ($meta.PSObject.Properties['bridgedAt'] -and $meta.bridgedAt) { $meta.bridgedAt } else { (Get-Date).ToString('o') }
+        $updatedMeta = [PSCustomObject][ordered]@{
+            version        = '2.1.0'
+            originalType   = $meta.originalType
+            linkTarget     = $meta.linkTarget
+            resolvedTarget = $currentResolved
+            bridgedAt      = $bridgedAtValue
+            lastSyncAt     = (Get-Date).ToString('o')
+            bridgeMode     = $modeUsed
+            syncedFiles    = $newSyncedFiles
+        }
+
+        Save-BridgeMeta -Path $DirectoryPath -Meta $updatedMeta
+        if ($hasUpdated) {
+            Write-Log "Bridge synced with updates: $DirectoryPath" 'Info'
+        } elseif ($hadLegacyMeta) {
+            Write-Log "Migrated legacy .bridge_meta.json to external state store: $DirectoryPath" 'Info'
+        }
     }
 }
 
@@ -644,7 +844,7 @@ function Invoke-RestoreDirectory {
 
     $meta = Read-BridgeMeta -Path $DirectoryPath
     if (-not $meta) {
-        Write-Log "Cannot restore '$DirectoryPath': No .bridge_meta.json found." 'Warn'
+        Write-Log "Cannot restore '$DirectoryPath': No bridge metadata found in state store or .bridge_meta.json." 'Warn'
         return
     }
 
@@ -677,7 +877,7 @@ function Invoke-RestoreDirectory {
                 if (-not (Test-Path -LiteralPath $upDir)) {
                     New-Item -ItemType Directory -Path $upDir -Force | Out-Null
                 }
-                Copy-Item -LiteralPath $lf.FullName -Destination $upstreamFile -Force
+                Copy-FilePreservingTimestamp -SourceFile $lf.FullName -DestFile $upstreamFile
                 Write-Log "Rescued local file to upstream before restore: $rel" 'Info'
             }
         }
@@ -696,6 +896,7 @@ function Invoke-RestoreDirectory {
     }
 
     if (Test-IsReparsePoint -Path $DirectoryPath) {
+        Remove-BridgeMeta -Path $DirectoryPath
         Write-Log "Restored successfully: $DirectoryPath" 'Success'
     } else {
         Write-Log "Failed to recreate link at: $DirectoryPath" 'Error'
@@ -1287,6 +1488,10 @@ foreach ($parentDir in $searchDirs) {
             }
         }
     }
+
+    if ($Action -eq 'Bridge' -or $Action -eq 'Sync') {
+        Prune-StaleBridgeStateForParent -ParentDir $parentDir
+    }
 }
 
 if ($HookMode) {
@@ -1295,6 +1500,6 @@ if ($HookMode) {
     if ($statusList.Count -eq 0) {
         Write-Host "No directory junctions or bridged skills found in scanned paths." -ForegroundColor DarkGray
     } else {
-        $statusList | Format-Table -AutoSize
+        $statusList | Format-Table Name, Mode, Status, LinkType, Path -AutoSize
     }
 }

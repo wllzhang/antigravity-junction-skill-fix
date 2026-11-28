@@ -21,16 +21,16 @@ Antigravity's core engine uses a Go-based Language Server (`language_server.exe`
 
 ---
 
-## 💡 The v2.0 Hybrid Solution
+## 💡 The v2.1 Hybrid Solution
 
-Version `2.0.0` introduces a **Hybrid Dual-Mode Engine** (`-Mode Auto`) that chooses the optimal strategy for each scope:
+Version `2.1.0` builds on the **Hybrid Dual-Mode Engine** (`-Mode Auto`) with **zero-pollution externalized workspace state** so bridged project skill folders stay byte-for-byte identical to upstream:
 
 ```mermaid
 flowchart LR
     A["SessionStart Hook"] --> B{"Global or Workspace?"}
     B -->|"Global (~/.gemini/config/skills)"| C["Manifest Mode: skills.json"]
-    B -->|"Workspace (.agents/skills)"| D["HardLink Mode: Real Dir + NTFS Hardlinks"]
-    C --> E["SKILL.md Loaded (Zero Conflict)"]
+    B -->|"Workspace (.agents/skills)"| D["HardLink Mode: Real Dir + External State"]
+    C --> E["SKILL.md Loaded (Zero Diff / Conflict)"]
     D --> E
 ```
 
@@ -40,10 +40,13 @@ flowchart LR
 - **Zero-Copy Cross-Drive**: Works across different drive letters (e.g., `D:` linked to `C:`) without duplicating files.
 - **Automatic v1 Migration**: Any legacy v1 `.bridge_meta.json` folders in `~/.gemini/config/skills/` are automatically restored back into directory links on first run.
 
-### 2. Workspace Skills (`.agents/skills/`, `.gemini/skills/`) → Hardened `HardLink` Mode
+### 2. Workspace Skills (`.agents/skills/`, `.gemini/skills/`) → Zero-Pollution `HardLink` Mode
+- **Zero Skill-Folder Pollution**: Bridge metadata is stored in an external hidden sidecar file (`~/.gemini/config/.junction_bridge_state.json`) instead of writing `.bridge_meta.json` inside skill folders. Workspace skills remain `in_sync` in Skills Manager with no false `project_newer` diffs or `held_back_removals`.
+- **Automatic Legacy Migration**: Any existing v1/v2.0 in-folder `.bridge_meta.json` files are automatically migrated into the external state store and removed from skill directories on next run.
+- **No-Op Sync Idempotency**: Skips writing state when nothing changed and preserves exact `LastWriteTimeUtc` timestamps in cross-drive `Copy` fallback mode.
 - **Sandbox-Safe**: Transforms workspace reparse points into real directories (`d----`) containing zero-copy NTFS hardlinks so Antigravity discovers them without violating workspace boundary rules.
 - **Severed-Hardlink Self-Healing**: Detects if an editor's atomic save (`temp -> rename`) broke an NTFS hardlink and automatically heals it while preserving the newer edit.
-- **Reverse Sync for New Files**: Newly created files inside a bridged skill folder are reverse-propagated to the upstream source and hardlinked instead of being pruned.
+- **Reverse Sync for New Files**: Newly created files inside a bridged skill folder are reverse-propagated to the upstream source and hardlinked instead of being pruned (`.git` and `.bridge_meta.json` are always excluded).
 - **Safe Unprivileged Restore**: Restoring a bridge whose metadata recorded `SymbolicLink` automatically falls back to `mklink /J` if Developer Mode is disabled.
 
 ---

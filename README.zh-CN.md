@@ -21,16 +21,16 @@ Antigravity 的核心文件发现与调度引擎是基于 Go 1.23+ 编译的本�
 
 ---
 
-## 💡 v2.0 混合双引擎解决方案
+## 💡 v2.1 混合双引擎解决方案
 
-`v2.0.0` 引入了**混合双模式引擎（`-Mode Auto`）**，针对全局目录与工作区目录分别采用最稳妥的处理策略：
+`v2.1.0` 在**混合双模式引擎（`-Mode Auto`）**基础上引入了**零污染外置状态存储**，保证工作区桥接技能目录与源目录字节级完全一致：
 
 ```mermaid
 flowchart LR
     A["SessionStart 钩子"] --> B{"全局目录还是工作区?"}
     B -->|"全局 (~/.gemini/config/skills)"| C["Manifest 模式: 生成 skills.json"]
-    B -->|"工作区 (.agents/skills)"| D["HardLink 模式: 实体目录 + NTFS 硬链接"]
-    C --> E["成功识别 SKILL.md (零冲突)"]
+    B -->|"工作区 (.agents/skills)"| D["HardLink 模式: 实体目录 + 外置状态"]
+    C --> E["成功识别 SKILL.md (零差异 / 零冲突)"]
     D --> E
 ```
 
@@ -40,10 +40,13 @@ flowchart LR
 - **跨盘符零拷贝**：即使源目录位于 `D:` 盘而全局配置位于 `C:` 盘，也无需复制任何文件。
 - **v1 自动迁移**：首次运行会自动将全局目录下遗留的 v1 `.bridge_meta.json` 桥接目录无损还原回原生目录链接。
 
-### 2. 工作区技能目录（`.agents/skills/`、`.gemini/skills/`）→ 强化版 `HardLink` 模式
+### 2. 工作区技能目录（`.agents/skills/`、`.gemini/skills/`）→ 零污染 `HardLink` 模式
+- **技能目录零污染**：桥接元数据统一写入全局外置隐藏文件 `~/.gemini/config/.junction_bridge_state.json`，不再向技能目录内写入 `.bridge_meta.json`。彻底消除 Skills Manager 中的「项目较新」误报与上游更新拦截（`held_back_removals`）。
+- **旧版元数据自动迁移**：下次执行时自动将历史遗留的目录内 `.bridge_meta.json` 迁移至外置状态文件并清理原文件。
+- **无变更真幂等**：无文件改动时不重写状态文件；跨盘 `Copy` 兜底模式精确保持源文件 `LastWriteTimeUtc` 时间戳。
 - **绕过工作区外部路径限制**：将外部目录链接透明重构为实体文件夹（`d----`）+ 零空间冗余的 NTFS 文件硬链接。
 - **断链自愈**：通过 Win32 文件 ID 检测编辑器原子保存（`tmp -> rename`）导致的硬链接断裂，自动保留最新修改并重新打通硬链接。
-- **新建文件反向同步**：在桥接目录内新建的文件会自动反向同步至源目录并建立硬链接，不再被清理逻辑误删。
+- **新建文件反向同步**：在桥接目录内新建的文件会自动反向同步至源目录并建立硬链接（始终排除 `.git` 与 `.bridge_meta.json`），不再被清理逻辑误删。
 - **无特权安全还原**：即使元数据记录原类型为 `SymbolicLink`，在未开启开发者模式时 `-Action Restore` 也会自动回退为 `mklink /J`，杜绝还原失败。
 
 ---

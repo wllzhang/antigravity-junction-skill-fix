@@ -1,9 +1,9 @@
 {
   "name": "antigravity-junction-skill-fix",
   "displayName": "Antigravity Windows Junction Skill Bridge",
-  "description": "Hybrid skill discovery bridge for Antigravity on Windows: non-destructive skills.json manifest mapping for global skills (Skills Manager compatible) and zero-copy NTFS hardlink directory bridge for workspace skills.",
+  "description": "Hybrid skill discovery bridge for Antigravity on Windows: non-destructive skills.json manifest mapping for global skills and zero-pollution NTFS hardlink directory bridge with externalized sidecar state for workspace skills.",
   "logo": "assets/logo.svg",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": {
     "name": "wllzhang",
     "url": "https://github.com/wllzhang"
