@@ -8,7 +8,7 @@
 
 **antigravity-junction-skill-fix** is an open-source Antigravity plugin and standalone utility that resolves skill discovery failures on Windows when skills are mounted via NTFS Directory Junctions (`mklink /J`) or Directory Symlinks (`mklink /D`).
 
-[中文说明 (Chinese Documentation)](README.zh-CN.md)
+[中文说明 (Chinese Documentation)](README.zh-CN.md) · [Changelog](CHANGELOG.md)
 
 ---
 
@@ -55,12 +55,20 @@ flowchart LR
 
 ### Option 1: Install as Antigravity Plugin (Recommended)
 
+**One-line PowerShell install** (works in PowerShell 7+ and Windows PowerShell 5.1 — shallow-clones to `$env:TEMP`, runs `install.ps1` with its sibling plugin files, and cleans up):
+
+```powershell
+$d = Join-Path $env:TEMP "antigravity-junction-skill-fix-$(Get-Random)"; try { git clone --depth 1 https://github.com/wllzhang/antigravity-junction-skill-fix.git $d; if ($LASTEXITCODE -eq 0) { $ps = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }; & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'install.ps1') } } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+```
+
+**Or clone locally** (also supports workspace-only installation via `.\install.ps1 -Workspace`):
+
 ```powershell
 git clone https://github.com/wllzhang/antigravity-junction-skill-fix.git
 cd antigravity-junction-skill-fix
-pwsh -ExecutionPolicy Bypass -File .\install.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
-*(Or in Windows PowerShell 5.1: `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
+*(Or in Windows PowerShell 5.1: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`)*
 
 The installer deploys the plugin to `~/.gemini/config/plugins/antigravity-junction-skill-fix` and runs an initial scan. Every new Antigravity conversation (`SessionStart`) keeps both global manifests and workspace bridges up to date automatically.
 
@@ -95,17 +103,23 @@ pwsh .\scripts\bridge.ps1 -Action Status
 To cleanly restore all skills and remove the plugin:
 
 ```powershell
-pwsh .\scripts\uninstall.ps1
+# Directly from the installed plugin directory
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\antigravity-junction-skill-fix\scripts\uninstall.ps1"
+
+# Or from a local clone
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
 ```
+*(Replace `pwsh` with `powershell` on Windows PowerShell 5.1.)*
 
 ---
 
 ## 🧪 Testing
 
-The project includes an end-to-end test suite covering 2-tier junction chains, hardlink live sync, severed-hardlink self-healing, reverse sync, unprivileged restore fallback, and Manifest mode (`skills.json` merging & legacy v1 migration):
+The project includes an end-to-end test suite covering 2-tier junction chains, hardlink live sync, severed-hardlink self-healing, reverse sync, unprivileged restore fallback, external state store migration/idempotency, and Manifest mode (`skills.json` merging & legacy v1 migration):
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
 ```
 
 All tests run automatically on GitHub Actions (`windows-latest`) on both `pwsh` and Windows PowerShell 5.1 (`powershell`).

@@ -8,7 +8,7 @@
 
 **antigravity-junction-skill-fix** 是一套开源的 Antigravity 插件与独立命令行工具，专为解决 Antigravity 在 Windows 下**无法识别通过目录联接（NTFS Junction `mklink /J`）或目录符号链接（Symlink `mklink /D`）挂载的 Skills** 而设计。
 
-[English Documentation (英文文档)](README.md)
+[English Documentation (英文文档)](README.md) · [更新日志 (Changelog)](CHANGELOG.md)
 
 ---
 
@@ -55,12 +55,20 @@ flowchart LR
 
 ### 方式 1：作为 Antigravity 插件一键安装（推荐）
 
+**PowerShell 一行安装**（兼容 PowerShell 7+ 与 Windows PowerShell 5.1：浅克隆到 `$env:TEMP`，携带仓库内插件文件执行 `install.ps1`，完成后自动清理临时目录）：
+
+```powershell
+$d = Join-Path $env:TEMP "antigravity-junction-skill-fix-$(Get-Random)"; try { git clone --depth 1 https://github.com/wllzhang/antigravity-junction-skill-fix.git $d; if ($LASTEXITCODE -eq 0) { $ps = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }; & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'install.ps1') } } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+```
+
+**或本地克隆后安装**（如需仅安装到当前工作区，可追加 `-Workspace`）：
+
 ```powershell
 git clone https://github.com/wllzhang/antigravity-junction-skill-fix.git
 cd antigravity-junction-skill-fix
-pwsh -ExecutionPolicy Bypass -File .\install.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
-*(如果是 Windows PowerShell 5.1 环境，可运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
+*(如果是 Windows PowerShell 5.1 环境，可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`)*
 
 安装程序会将插件部署到 `~/.gemini/config/plugins/antigravity-junction-skill-fix` 并立即执行一次初始化扫描。此后每次开启新会话（`SessionStart`），插件都会自动维护全局清单与工作区硬链接桥接。
 
@@ -95,17 +103,23 @@ pwsh .\scripts\bridge.ps1 -Action Status
 如需卸载，运行卸载脚本即可无损还原所有状态并清理插件文件：
 
 ```powershell
-pwsh .\scripts\uninstall.ps1
+# 直接从已安装插件目录执行（一行安装后无需重新克隆）
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\antigravity-junction-skill-fix\scripts\uninstall.ps1"
+
+# 或在本地克隆仓库中执行
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
 ```
+*(Windows PowerShell 5.1 环境将 `pwsh` 替换为 `powershell`。)*
 
 ---
 
 ## 🧪 自动化测试
 
-项目内置端到端测试套件，覆盖多层嵌套链接解析、硬链接实时同步、断链自愈、新建文件反向同步、无特权还原回退以及 Manifest 模式（`skills.json` 合并与 v1 自动迁移）：
+项目内置端到端测试套件，覆盖多层嵌套链接解析、硬链接实时同步、断链自愈、新建文件反向同步、无特权还原回退、外置状态迁移与无变更幂等以及 Manifest 模式（`skills.json` 合并与 v1 自动迁移）：
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\bridge.Tests.ps1
 ```
 
 测试在 GitHub Actions（`windows-latest` 虚拟机）上对 `pwsh` 与 Windows PowerShell 5.1（`powershell`）进行持续集成验证。
